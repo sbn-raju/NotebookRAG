@@ -149,7 +149,7 @@ Two mechanisms are supported. **Option A is the default.**
 - **A. Client-confirmed upload (default).** After a successful `PUT` to S3, the frontend calls `POST /sources/{id}/complete`. The API checks the object with `HeadObject` and publishes `document.uploaded` to RabbitMQ. This is simple, easy to test locally, and the event already carries all the context it needs (user, notebook, source).
 - **B. S3 event notifications (safety net / future).** S3 `ObjectCreated` events go to SQS (or EventBridge), and a small bridge consumer republishes them to RabbitMQ. This covers clients that upload but never call `/complete`. Because the worker is idempotent on `source_id`, it is safe to run both mechanisms together.
 
-> For local development, MinIO can stand in for S3 and can send bucket notifications straight to RabbitMQ over AMQP.
+> For local development, MinIO can stand in for S3.
 
 ### Ingestion pipeline stages (worker)
 
@@ -308,12 +308,15 @@ The bucket is private and blocks all public access. All access goes through pres
 
 ## Messaging Design (RabbitMQ)
 
-| Exchange            | Type    | Routing Key            | Queue                       | Consumer           |
-| ------------------- | ------- | ---------------------- | --------------------------- | ------------------ |
-| `documents`         | topic   | `document.uploaded`    | `documents.ingest`          | Ingestion worker   |
-| `documents`         | topic   | `document.deleted`     | `documents.cleanup`         | Cleanup worker     |
-| `documents`         | topic   | `document.reindex`     | `documents.ingest`          | Ingestion worker   |
-| `documents.dlx`     | fanout  | —                      | `documents.ingest.dlq`      | Manual / alerting  |
+Code: `backend/src/services/messaging.py` (topology, publisher, consumer), `backend/src/services/ingestion.py` (producer + progress), `backend/src/workers/ingest.py` (worker).
+
+| Exchange        | Type   | Routing Key                               | Queue                                  | Consumer          |
+| --------------- | ------ | ----------------------------------------- | -------------------------------------- | ----------------- |
+| `documents`     | topic  | `document.uploaded`, `document.reindex`   | `documents.ingest`                     | Ingestion worker  |
+| *(default)*     | direct | `documents.ingest.retry.<delay>ms`        | one TTL queue per retry step (10 s, 60 s) | — (expires back to `documents.ingest`) |
+| `documents.dlx` | fanout | —                                         | `documents.ingest.dlq`                 | Manual / alerting |
+
+All queues are **quorum queues** (replicated, durable).
 
 **Message contract: `document.uploaded`**
 ```json
@@ -326,18 +329,21 @@ The bucket is private and blocks all public access. All access goes through pres
   "user_id": "string",
   "s3_bucket": "string",
   "s3_key": "string",
-  "mime_type": "string",
-  "attempt": 1
+  "mime_type": "string"
 }
 ```
+The attempt number is carried in the `x-attempt` message header, not in the body.
 
 **Delivery guarantees**
 
-- Durable exchanges and queues, persistent messages, publisher confirms.
-- Manual ACK, sent only after the source reaches `ready` or a terminal `failed`.
-- `prefetch_count` kept low (e.g. 2–4), because ingestion is I/O-heavy and slow.
-- Retries use a delay queue with exponential backoff (up to 3 attempts), then the message goes to the DLQ and the source is marked `failed`.
-- **Idempotency:** consumers are idempotent on `source_id`. Delivery is at-least-once, so duplicates are expected and safe.
+- Durable exchanges, quorum queues, persistent messages, and publisher confirms with `mandatory`. `enqueue_ingest()` returns only after the broker has stored the message.
+- Manual ACK, sent only after the source reaches `ready`, or after the message has moved to a retry queue or the DLQ.
+- Prefetch (`INGEST_PREFETCH`, default 4) caps how many jobs each worker process runs at once.
+- Retries go through TTL delay queues (`INGEST_RETRY_DELAYS_S`, default `[10, 60]`, so 3 attempts in total). After the last attempt the source is marked `failed` and the message goes to the DLQ, with `x-error` and `x-attempts` headers. Malformed messages, and a `PermanentJobError` raised by the handler, go to the DLQ straight away.
+- If a worker dies, the broker re-delivers its unacked messages. `x-delivery-limit: 5` dead-letters a message that keeps crashing workers. Dead-lettering is at-least-once.
+- **Idempotency:** the worker claims a source atomically (`uploaded|processing → processing`) and skips any other status. Delivery is at-least-once, so duplicates are expected and safe.
+- **Shutdown:** on SIGTERM the worker cancels its consumer and lets in-flight jobs finish.
+- RabbitMQ's `consumer_timeout` (default 30 min) closes the channel if a single job stays unacked longer than that. Raise it on the broker if documents can take longer.
 
 ---
 
@@ -428,7 +434,8 @@ RAG/
     │   ├── models/               # Pydantic schemas
     │   ├── services/
     │   │   ├── storage.py        # S3 presigned URLs, get/delete objects
-    │   │   ├── messaging.py      # RabbitMQ publisher
+    │   │   ├── messaging.py      # RabbitMQ topology, publisher, consumer
+    │   │   ├── ingestion.py      # Ingest event producer + progress
     │   │   ├── cache.py          # Redis helpers
     │   │   ├── embeddings.py     # OpenAI embeddings
     │   │   ├── vectorstore.py    # Qdrant client
@@ -469,10 +476,10 @@ QDRANT_API_KEY=
 QDRANT_COLLECTION=chunks
 
 # Redis
-REDIS_URL=redis://localhost:6379/0
+REDIS_URL=redis://localhost:6379/0   # cache only (allkeys-lru)
 
 # RabbitMQ
-RABBITMQ_URL=amqp://guest:guest@localhost:5672/
+RABBITMQ_URL=amqp://admin:change_this_password@localhost:5672/
 
 # S3
 AWS_REGION=us-east-1
@@ -519,7 +526,7 @@ docker compose up -d   # MongoDB, Qdrant, Redis, RabbitMQ, MinIO
 | MongoDB          | `mongodb://localhost:27017`           |
 | Qdrant dashboard | http://localhost:6333/dashboard       |
 | Redis            | `redis://localhost:6379`              |
-| RabbitMQ UI      | http://localhost:15672 (guest/guest)  |
+| RabbitMQ UI      | http://localhost:15672 (admin/change_this_password) |
 | MinIO console    | http://localhost:9001                 |
 
 ### 2. Run the backend API
@@ -567,7 +574,7 @@ npm run dev   # http://localhost:5173
 ## Reliability & Scaling
 
 - **Stateless API** that scales horizontally behind a load balancer.
-- **Workers** scale on their own, based on RabbitMQ queue depth.
+- **Workers** scale on their own, based on RabbitMQ queue depth (`documents.ingest` ready + unacked messages).
 - **Backpressure**: prefetch limits and OpenAI batch sizing keep the system within embedding API rate limits.
 - **Failure handling**: retries with backoff, a DLQ for poison messages, and the source is marked `failed` with an error message the user can act on (plus a retry button).
 - **Re-indexing**: because Qdrant is a derived index, a `document.reindex` event rebuilds a source's vectors from S3 (e.g. after changing the embedding model).
@@ -581,7 +588,8 @@ npm run dev   # http://localhost:5173
 - [ ] Auth (signup / login / refresh / logout)
 - [ ] Notebook CRUD
 - [ ] Direct-to-S3 upload with presigned URLs
-- [ ] RabbitMQ ingestion pipeline (PDF, DOCX, TXT, MD)
+- [x] RabbitMQ ingestion worker (claim, delayed retries, DLQ, graceful shutdown)
+- [ ] Ingestion pipeline: extract / chunk / embed / index (PDF, DOCX, TXT, MD)
 - [ ] Qdrant indexing + filtered retrieval
 - [ ] Streaming chat with citations
 - [ ] Live source status via SSE
