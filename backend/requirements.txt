@@ -1,0 +1,19 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30
+pydantic>=2.7,<3
+pydantic-settings>=2.4,<3
+
+# MongoDB: PyMongo's native async client (Motor is deprecated)
+pymongo>=4.13,<5
+
+# Qdrant: is_tenant payload indexes need server v1.11+ (compose runs v1.13.4)
+qdrant-client>=1.13,<1.14  # keep within 1 minor of the server image (qdrant v1.13.4)
+
+# Redis: redis-py with the hiredis parser for speed
+redis[hiredis]>=5.0.1,<9  # Redis.from_pool
+
+# RabbitMQ: asyncio client with automatic reconnection (connect_robust)
+aio-pika>=9.4,<10
+
+pytest>=8
+httpx>=0.27  # FastAPI TestClient
