@@ -31,7 +31,7 @@ This document describes the system architecture, the document ingestion pipeline
 
 | Layer              | Technology                         | Responsibility                                                   |
 | ------------------ | ---------------------------------- | ---------------------------------------------------------------- |
-| Frontend           | React.js (Vite + TypeScript)       | Auth screens, notebook UI, source upload, chat with citations    |
+| Frontend           | React.js (Vite + TypeScript), Tailwind CSS, Aceternity UI | Auth screens, notebook UI, source upload, chat with citations    |
 | Backend API        | Python FastAPI                     | REST API, auth, presigned URLs, chat orchestration               |
 | Ingestion Workers  | Python (same codebase as the API)  | Consume queue events, parse, chunk, embed, index documents       |
 | Primary Database   | MongoDB                            | Users, notebooks, sources, chunks metadata, chat history         |
@@ -142,6 +142,21 @@ sequenceDiagram
     API-->>FE: {status: "ready", chunks: N}
 ```
 
+### What is implemented today
+
+Users sign up, log in and work in **sessions**. A session is what the rest of this document calls a notebook: it belongs to one user and has its own documents and one chat. Sources, chunks and messages keep the session ID in `notebook_id`. The [API Overview](#api-overview) lists what exists.
+
+1. `POST /api/v1/sessions/{session_id}/sources/upload-url` with `{filename, size_bytes}` returns `{source_id, s3_key, upload_url, headers, expires_in}`.
+2. The browser sends the file with `PUT upload_url`, using exactly the returned `headers`.
+3. `POST /api/v1/sessions/{session_id}/sources/{source_id}/complete` checks the object's size in S3, moves the source from `pending_upload` to `uploaded`, and publishes `document.uploaded`. It is safe to retry.
+4. `GET /api/v1/sessions/{session_id}/sources` lists the session's sources with status and live progress. The frontend polls it while anything is processing.
+
+The object key is `sessions/{session_id}/sources/{source_id}/{filename}`. In `sources`, `user_id` and `notebook_id` are strings.
+
+The ingestion worker then takes the source to `ready`: download, extract, chunk, embed, index (stages 1–8 below; code in `backend/src/workers/pipeline/`). It needs `OPENAI_API_KEY` and refuses to start without it, so events wait in `documents.ingest`. Scanned PDFs without a text layer end as `failed`, because there is no OCR.
+
+Code: `backend/src/services/storage.py`, `backend/src/api/sources.py`, `frontend/src/api/sources.ts`, `frontend/src/features/sources/`.
+
 ### How the upload event is triggered
 
 Two mechanisms are supported. **Option A is the default.**
@@ -156,12 +171,12 @@ Two mechanisms are supported. **Option A is the default.**
 | Stage           | Description                                                                                         |
 | --------------- | --------------------------------------------------------------------------------------------------- |
 | 1. Claim        | Atomically move the source from `uploaded` to `processing` in MongoDB. Skip if it is already `processing` or `ready` (idempotency). |
-| 2. Download     | Stream the object from S3 to a temporary file.                                                     |
+| 2. Download     | Read the object from S3 (at most `MAX_UPLOAD_MB`).                                                 |
 | 3. Extract      | Pull out text according to file type (PDF, DOCX, TXT/MD, HTML for URLs). Keep page numbers for citations. |
 | 4. Clean        | Normalize whitespace, strip repeated headers and footers, drop empty pages.                        |
-| 5. Chunk        | Split recursively on headings, then paragraphs, then sentences. About 500–800 tokens per chunk with roughly 100 tokens of overlap. |
+| 5. Chunk        | Split on headings, paragraphs and sentences. Up to 700 tokens per chunk with up to 100 tokens of overlap; no overlap across headings. |
 | 6. Embed        | Call the OpenAI embeddings API (e.g. `text-embedding-3-small`) in batches, retrying with exponential backoff. |
-| 7. Index        | Upsert into Qdrant with a payload of `{user_id, notebook_id, source_id, chunk_id, page, text}`.    |
+| 7. Index        | Upsert into Qdrant with a payload of `{user_id, notebook_id, source_id, chunk_id, index, page, text}`.    |
 | 8. Persist      | Store chunk metadata in MongoDB. Set the source to `ready` and record `chunk_count` and `token_count`. |
 | 9. Summarize    | *(Optional)* Generate a source summary and suggested questions, like NotebookLM's source guide.     |
 | 10. Notify      | Publish progress and the final status to Redis pub/sub so the UI updates live.                     |
@@ -206,7 +221,8 @@ sequenceDiagram
 
 - Answer only from the retrieved context. If the context doesn't cover the question, say so.
 - Every claim must cite its chunk, e.g. `[1]`, `[2]`. The frontend turns these into links to the source passage.
-- Retrieval defaults: `top_k = 8`, cosine similarity, a minimum score threshold, and an optional MMR pass to cut near-duplicate chunks.
+- Retrieval: `top_k = 8`, cosine similarity, only `ready` sources. A follow-up question is embedded together with the previous one. A minimum score and MMR are not implemented.
+- Code: `backend/src/services/rag.py`, `backend/src/api/chat.py`.
 
 ---
 
@@ -293,7 +309,7 @@ sequenceDiagram
 
 - **Collection:** `chunks` (a single collection, with payload-based multi-tenancy)
 - **Vector size:** set by the embedding model (1536 for `text-embedding-3-small`), distance `Cosine`
-- **Payload:** `user_id`, `notebook_id`, `source_id`, `chunk_id`, `page`, `text`
+- **Payload:** `user_id`, `notebook_id`, `source_id`, `chunk_id`, `index`, `page`, `text`
 - **Payload indexes:** `user_id`, `notebook_id`, `source_id` (keyword) for fast filtered search
 
 ### S3 layout
@@ -367,42 +383,28 @@ Cache entries are invalidated whenever their underlying MongoDB data changes (so
 All routes are prefixed with `/api/v1`. All routes except auth require `Authorization: Bearer <access_token>`.
 
 **Auth**
-| Method | Endpoint             | Description                   |
-| ------ | -------------------- | ----------------------------- |
-| POST   | `/auth/signup`       | Create account                |
-| POST   | `/auth/login`        | Get access + refresh tokens   |
-| POST   | `/auth/refresh`      | Rotate tokens                 |
-| POST   | `/auth/logout`       | Revoke refresh token          |
-| GET    | `/auth/me`           | Current user profile          |
+| Method | Endpoint             | Description                                             |
+| ------ | -------------------- | ------------------------------------------------------- |
+| POST   | `/auth/signup`       | Create account and sign in                              |
+| POST   | `/auth/login`        | Sign in: access token + refresh cookie                  |
+| POST   | `/auth/refresh`      | New access token; replaces the refresh cookie           |
+| POST   | `/auth/logout`       | Revoke the refresh token                                |
+| GET    | `/auth/me`           | Current user                                            |
+| PATCH  | `/auth/me`           | Change own name                                         |
+| POST   | `/auth/password`     | Change own password; signs out other devices            |
 
-**Notebooks**
-| Method | Endpoint                  | Description            |
-| ------ | ------------------------- | ---------------------- |
-| GET    | `/notebooks`              | List user's notebooks  |
-| POST   | `/notebooks`              | Create notebook        |
-| GET    | `/notebooks/{id}`         | Get notebook           |
-| PATCH  | `/notebooks/{id}`         | Rename / update        |
-| DELETE | `/notebooks/{id}`         | Delete notebook + all sources |
+**Sessions, sources and chat** (own sessions only)
+| Method | Endpoint                                  | Description                              |
+| ------ | ----------------------------------------- | ---------------------------------------- |
+| GET    | `/sessions`                               | List sessions                            |
+| POST   | `/sessions`                               | Create session                           |
+| GET    | `/sessions/{id}/sources`                  | List sources with status and progress    |
+| POST   | `/sessions/{id}/sources/upload-url`       | Create source record + presigned PUT URL |
+| POST   | `/sessions/{id}/sources/{source_id}/complete` | Confirm upload, publish ingestion event |
+| GET    | `/sessions/{id}/messages`                 | Chat history                             |
+| POST   | `/sessions/{id}/messages`                 | Ask a question (streamed SSE response)   |
 
-**Sources**
-| Method | Endpoint                                   | Description                                  |
-| ------ | ------------------------------------------ | -------------------------------------------- |
-| POST   | `/notebooks/{id}/sources/upload-url`       | Create source record + presigned PUT URL     |
-| POST   | `/sources/{source_id}/complete`            | Confirm upload, publish ingestion event      |
-| POST   | `/notebooks/{id}/sources/url`              | Add a web URL as a source                    |
-| GET    | `/notebooks/{id}/sources`                  | List sources with status                     |
-| GET    | `/sources/{source_id}/status`              | Poll processing status                       |
-| GET    | `/notebooks/{id}/sources/events`           | SSE stream of status updates                 |
-| GET    | `/sources/{source_id}/download-url`        | Presigned GET URL to view the original       |
-| DELETE | `/sources/{source_id}`                     | Delete source (S3 + Mongo + Qdrant)          |
-
-**Chat**
-| Method | Endpoint                                   | Description                                  |
-| ------ | ------------------------------------------ | -------------------------------------------- |
-| POST   | `/notebooks/{id}/conversations`            | Start conversation                           |
-| GET    | `/notebooks/{id}/conversations`            | List conversations                           |
-| POST   | `/conversations/{cid}/messages`            | Ask a question (streamed SSE response)       |
-| GET    | `/conversations/{cid}/messages`            | Conversation history                         |
+Planned: rename and delete sessions, delete sources, web URLs as sources, viewing the original file.
 
 Interactive API docs are served by FastAPI at `/docs` (Swagger UI) and `/redoc`.
 
@@ -462,7 +464,7 @@ API_BASE_URL=http://localhost:8000
 CORS_ORIGINS=http://localhost:5173
 
 # Auth
-JWT_SECRET=change-me
+JWT_SECRET=                 # required, 32+ characters
 JWT_ACCESS_TTL_MIN=15
 JWT_REFRESH_TTL_DAYS=7
 
@@ -485,7 +487,7 @@ RABBITMQ_URL=amqp://admin:change_this_password@localhost:5672/
 AWS_REGION=us-east-1
 AWS_ACCESS_KEY_ID=
 AWS_SECRET_ACCESS_KEY=
-S3_BUCKET=notebookrag-sources
+S3_BUCKET=notebookrag-sources   # bucket names are global: choose your own
 S3_ENDPOINT_URL=            # set to http://localhost:9000 for MinIO
 S3_PRESIGN_EXPIRY_SEC=600
 MAX_UPLOAD_MB=50
@@ -493,7 +495,7 @@ MAX_UPLOAD_MB=50
 # OpenAI
 OPENAI_API_KEY=
 OPENAI_EMBEDDING_MODEL=text-embedding-3-small
-OPENAI_CHAT_MODEL=gpt-4o-mini
+OPENAI_CHAT_MODEL=gpt-6-luna   # gpt-4o-mini shuts down on 2027-01-14
 ```
 
 Frontend environment variables (`frontend/.env`):
@@ -529,17 +531,49 @@ docker compose up -d   # MongoDB, Qdrant, Redis, RabbitMQ, MinIO
 | RabbitMQ UI      | http://localhost:15672 (admin/change_this_password) |
 | MinIO console    | http://localhost:9001                 |
 
-### 2. Run the backend API
+### 2. Set up the S3 bucket (once)
+
+1. Install the backend and create `backend/.env` (first four commands of step 3).
+2. In `backend/.env`, set `AWS_REGION`, `S3_BUCKET` and credentials. A name like `<prefix>-<account-id>-<region>-an` is created in your account's own namespace, so nobody else can take it. Any other name must be globally unique.
+3. Create and configure the bucket (versioning, SSE-S3, HTTPS-only policy, CORS for `CORS_ORIGINS`). Re-run it whenever `CORS_ORIGINS` changes:
+
+```bash
+python -m src.scripts.setup_s3
+```
+
+The script needs credentials that can administer the bucket. The API only needs this:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject"],
+      "Resource": "arn:aws:s3:::<bucket>/sessions/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::<bucket>"
+    }
+  ]
+}
+```
+
+`GetObject` is what `HeadObject` checks. Without `ListBucket`, S3 reports a missing file as 403 instead of 404.
+
+### 3. Run the backend API
 
 ```bash
 cd backend
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
+cp .env.example .env       # then set JWT_SECRET and the keys
 uvicorn src.main:app --reload --port 8000
 ```
 
-### 3. Run the ingestion worker (separate terminal)
+### 4. Run the ingestion worker (separate terminal)
 
 ```bash
 cd backend
@@ -547,7 +581,7 @@ source .venv/bin/activate
 python -m src.workers.ingest
 ```
 
-### 4. Run the frontend
+### 5. Run the frontend
 
 ```bash
 cd frontend
@@ -563,7 +597,7 @@ npm run dev   # http://localhost:5173
 - **Passwords** are hashed with argon2 (or bcrypt) and never stored or logged in plain text.
 - **JWT**: short-lived access tokens and rotating refresh tokens kept in an httpOnly cookie. The refresh token allow-list lives in Redis so logout and revocation take effect immediately.
 - **Authorization**: every resource lookup checks `user_id` ownership. Qdrant searches always filter on `user_id` and `notebook_id`.
-- **S3**: the bucket is private, presigned URLs are short-lived and tied to one key, the upload URL enforces `Content-Type` and the API enforces the size limit, and objects are encrypted at rest with SSE-S3 or SSE-KMS.
+- **S3**: the bucket is private, presigned URLs are short-lived and tied to one key, the upload URL signs `Content-Type` and `Content-Length`, the API enforces the size limit, and objects are encrypted at rest with SSE-S3 or SSE-KMS.
 - **Upload validation**: an allow-list of MIME types, magic-byte checks in the worker, and a maximum file size.
 - **Prompt injection**: document text is placed in the context as untrusted data. The system prompt tells the model never to follow instructions found inside sources.
 - **Rate limiting**: limits per user on chat and upload endpoints, backed by Redis.
@@ -585,13 +619,13 @@ npm run dev   # http://localhost:5173
 
 ## Roadmap
 
-- [ ] Auth (signup / login / refresh / logout)
-- [ ] Notebook CRUD
-- [ ] Direct-to-S3 upload with presigned URLs
+- [x] Auth (signup / login / refresh / logout)
+- [ ] Notebook CRUD (sessions can be created and listed; no rename or delete)
+- [x] Direct-to-S3 upload with presigned URLs (per session; no auth yet)
 - [x] RabbitMQ ingestion worker (claim, delayed retries, DLQ, graceful shutdown)
-- [ ] Ingestion pipeline: extract / chunk / embed / index (PDF, DOCX, TXT, MD)
-- [ ] Qdrant indexing + filtered retrieval
-- [ ] Streaming chat with citations
+- [x] Ingestion pipeline: extract / chunk / embed / index (PDF, DOCX, TXT, MD)
+- [x] Qdrant indexing + filtered retrieval
+- [x] Streaming chat with citations
 - [ ] Live source status via SSE
 - [ ] Web URL and YouTube transcript sources
 - [ ] Auto-generated source summaries & suggested questions

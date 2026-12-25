@@ -61,6 +61,18 @@ def progress_key(source_id: str) -> str:
     return f"ingest:progress:{source_id}"
 
 
+async def get_progress(source_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Latest progress by source ID. Best-effort: missing if expired or Redis is down."""
+    if not source_ids:
+        return {}
+    try:
+        values = await get_redis().mget([progress_key(i) for i in source_ids])
+    except RedisError:
+        logger.warning("Could not read ingestion progress", exc_info=True)
+        return {}
+    return {i: json.loads(v) for i, v in zip(source_ids, values) if v}
+
+
 def events_channel(user_id: str) -> str:
     return f"ingest:events:{user_id}"
 

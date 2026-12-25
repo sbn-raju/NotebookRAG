@@ -17,9 +17,15 @@ from fastapi.testclient import TestClient
 from src.db.mongo import get_db
 from src.main import app
 from src.services.ingestion import enqueue_ingest, progress_key
-from src.services.messaging import IngestConsumer, IngestTopology, declare_ingest_topology, get_rabbitmq
+from src.services.messaging import (
+    IngestConsumer,
+    IngestTopology,
+    PermanentJobError,
+    declare_ingest_topology,
+    get_rabbitmq,
+)
 from src.services.redis_client import get_redis
-from src.workers.ingest import make_handler, pipeline_not_implemented
+from src.workers.ingest import make_handler
 
 
 @pytest.fixture(scope="module")
@@ -169,16 +175,20 @@ def test_retries_exhausted_failed_and_dead_lettered(client):
     client.portal.call(run)
 
 
-def test_unimplemented_pipeline_fails_without_retries(client):
+def test_permanent_error_fails_without_retries(client):
     async def run():
         src = await _source()
-        async with _broker(pipeline_not_implemented) as (exchange, topo, channel):
+
+        async def unreadable(source, progress):
+            raise PermanentJobError("The PDF could not be read")
+
+        async with _broker(unreadable) as (exchange, topo, channel):
             await enqueue_ingest(src, exchange=exchange)
             await _wait_for(lambda: _is(src, "failed"))
             await asyncio.sleep(0.2)
             msg = await _dlq_message(channel, topo)
         assert (await _status(src))["attempts"] == 1
-        assert msg is not None and "not implemented" in msg.headers["x-error"]
+        assert msg is not None and "could not be read" in msg.headers["x-error"]
         await _cleanup(src)
 
     client.portal.call(run)

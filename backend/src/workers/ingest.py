@@ -8,7 +8,7 @@ Per job:
 1. Claim: atomically move the source `uploaded|processing → processing` in
    MongoDB. Anything else (ready, failed, deleted) is skipped and acked, so
    duplicate deliveries are harmless.
-2. Run the pipeline (download → extract → clean → chunk → embed → index).
+2. Run the pipeline (src/workers/pipeline: download → extract → chunk → embed → index).
 3. Mark `ready`, or on the final failed attempt mark `failed` (the message is
    then dead-lettered). Earlier failures go to a delayed retry queue.
 4. Publish progress to Redis for the UI.
@@ -30,6 +30,7 @@ from pymongo import ReturnDocument
 
 from src.core.config import Settings, get_settings
 from src.db.mongo import close_mongo, connect_mongo, get_db
+from src.services.embeddings import close_openai
 from src.services.ingestion import publish_progress
 from src.services.messaging import (
     IngestConsumer,
@@ -41,23 +42,19 @@ from src.services.messaging import (
 )
 from src.services.redis_client import close_redis, connect_redis
 from src.services.vectorstore import close_qdrant, connect_qdrant
+from src.workers.pipeline import run_pipeline
 
 logger = logging.getLogger(__name__)
 
 ProgressFn = Callable[[str, int], Awaitable[None]]  # (stage, percent)
-# Takes the claimed source document; returns {"chunk_count": int, "token_count": int}.
+# Takes the claimed source document; returns chunk_count, token_count and embedding_model.
 # Must be idempotent: use deterministic Qdrant point ids and upserts.
-Pipeline = Callable[[dict[str, Any], ProgressFn], Awaitable[dict[str, int]]]
+Pipeline = Callable[[dict[str, Any], ProgressFn], Awaitable[dict[str, Any]]]
 
 CLAIMABLE = ["uploaded", "processing"]  # "processing" = re-delivery after a crash
 
 
-async def pipeline_not_implemented(source: dict[str, Any], progress: ProgressFn) -> dict[str, int]:
-    # TODO: download from S3 → extract → clean → chunk → embed (OpenAI) → upsert to Qdrant.
-    raise PermanentJobError("Ingestion pipeline is not implemented yet")
-
-
-def make_handler(pipeline: Pipeline = pipeline_not_implemented) -> Callable[[Job], Awaitable[None]]:
+def make_handler(pipeline: Pipeline = run_pipeline) -> Callable[[Job], Awaitable[None]]:
     async def handle(job: Job) -> None:
         event = job.data
         try:
@@ -98,7 +95,8 @@ def make_handler(pipeline: Pipeline = pipeline_not_implemented) -> Callable[[Job
             {"_id": source_id},
             {"$set": {"status": "ready", "error": None, "processed_at": datetime.now(UTC),
                       "chunk_count": result.get("chunk_count", 0),
-                      "token_count": result.get("token_count", 0)}},
+                      "token_count": result.get("token_count", 0),
+                      "embedding_model": result.get("embedding_model")}},
         )
         await publish_progress(uid, sid, "ready", "done", 100)
         logger.info("Source %s ready", sid)
@@ -116,8 +114,11 @@ def worker_settings(settings: Settings) -> Settings:
     })
 
 
-async def run_worker(pipeline: Pipeline = pipeline_not_implemented, stop: asyncio.Event | None = None) -> None:
+async def run_worker(pipeline: Pipeline = run_pipeline, stop: asyncio.Event | None = None) -> None:
     settings = worker_settings(get_settings())
+    if pipeline is run_pipeline and settings.openai_api_key is None:
+        # Refuse to start: otherwise every queued source would be marked failed.
+        raise SystemExit("OPENAI_API_KEY is not set (backend/.env)")
     stop = stop or asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -132,6 +133,7 @@ async def run_worker(pipeline: Pipeline = pipeline_not_implemented, stop: asynci
         stack.push_async_callback(close_redis)
         connection = await connect_rabbitmq(settings, name="notebookrag-ingest-worker")
         stack.push_async_callback(close_rabbitmq)
+        stack.push_async_callback(close_openai)  # the client is created on first use
 
         consumer = IngestConsumer(connection, ingest_topology(settings), settings.ingest_prefetch)
         logger.info("Ingestion worker started")
