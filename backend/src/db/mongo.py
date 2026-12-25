@@ -52,8 +52,9 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     await db.notebooks.create_indexes([IndexModel([("user_id", ASCENDING), ("updated_at", ASCENDING)])])
     await db.sources.create_indexes([IndexModel([("notebook_id", ASCENDING), ("status", ASCENDING)])])
     await db.chunks.create_indexes([IndexModel([("source_id", ASCENDING), ("index", ASCENDING)])])
+    await db.sessions.create_indexes([IndexModel([("user_id", ASCENDING), ("updated_at", ASCENDING)])])
     await db.messages.create_indexes(
-        [IndexModel([("conversation_id", ASCENDING), ("created_at", ASCENDING)])]
+        [IndexModel([("notebook_id", ASCENDING), ("created_at", ASCENDING)])]
     )
 
 

@@ -1,121 +1,83 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import './App.css'
+import { MotionConfig } from 'motion/react'
+import { useCallback, useEffect, useState } from 'react'
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router'
+import {
+  ApiError,
+  errorMessage,
+  refreshSession,
+  request,
+  setAccessToken,
+  setSignedOutHandler,
+  type AuthResponse,
+  type User,
+} from '@/api/client'
+import { Button } from '@/components/ui/button'
+import { AuthContext } from '@/features/auth/auth'
+import { LoginPage, SignupPage } from '@/features/auth/AuthPages'
+import { AppShell } from '@/features/workspace/AppShell'
 
 function App() {
-  const [count, setCount] = useState(0)
+  // undefined: not known yet; null: signed out
+  const [user, setUser] = useState<User | null | undefined>(undefined)
+  const [error, setError] = useState('')
+
+  const restore = useCallback(async () => {
+    try {
+      setUser((await refreshSession()).user)
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) setUser(null)
+      else setError(errorMessage(e))
+    }
+  }, [])
+
+  useEffect(() => {
+    setSignedOutHandler(() => {
+      setAccessToken(null)
+      setUser(null)
+    })
+    // The user is only set after the request, not during this effect.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void restore()
+  }, [restore])
+
+  async function signOut() {
+    await request('/auth/logout', { method: 'POST' })
+    setAccessToken(null)
+    setUser(null)
+  }
+
+  const onSignedIn = (auth: AuthResponse) => setUser(auth.user)
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.tsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
-
-      <div className="ticks"></div>
-
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
+    <MotionConfig reducedMotion="user">
+      <BrowserRouter>
+        {user === undefined ? (
+          error && (
+            <div className="flex min-h-svh flex-col items-center justify-center gap-4 px-5 text-center">
+              <p role="alert">{error}</p>
+              <Button
+                onClick={() => {
+                  setError('')
+                  void restore()
+                }}
+              >
+                Try again
+              </Button>
+            </div>
+          )
+        ) : user === null ? (
+          <Routes>
+            <Route path="/login" element={<LoginPage onSignedIn={onSignedIn} />} />
+            <Route path="/signup" element={<SignupPage onSignedIn={onSignedIn} />} />
+            <Route path="*" element={<Navigate to="/login" replace />} />
+          </Routes>
+        ) : (
+          <AuthContext value={{ user, setUser, signOut }}>
+            <AppShell key={user.id} />
+          </AuthContext>
+        )}
+      </BrowserRouter>
+    </MotionConfig>
   )
 }
 
