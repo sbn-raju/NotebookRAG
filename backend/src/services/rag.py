@@ -4,13 +4,17 @@ from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
 from typing import Any
 
+import openai
+
 from src.core.config import get_settings
-from src.services.embeddings import embed_texts, get_openai
+from src.services.embeddings import embed_query, get_openai
 from src.services.vectorstore import get_qdrant, tenant_filter
 
 TOP_K = 8
 HISTORY_MESSAGES = 6
 MAX_ANSWER_TOKENS = 4000  # includes the model's hidden reasoning
+# These models don't reason, and reject the reasoning_effort argument.
+NON_REASONING_MODELS = ("gpt-3.5", "gpt-4", "chatgpt-4o")
 
 SYSTEM_PROMPT = """\
 You answer questions about the user's documents, using only the numbered passages in the latest message.
@@ -41,7 +45,7 @@ async def retrieve(user_id: str, session_id: str, filenames: dict[str, str], que
     """The passages closest to the question. `filenames` maps each searchable source ID to its name."""
     # A follow-up ("and in 2023?") means little alone, so search with the previous question too.
     previous = [m["content"] for m in history if m["role"] == "user"][-1:]
-    [vector] = await embed_texts(["\n".join([*previous, question])])
+    vector = await embed_query("\n".join([*previous, question]))
     result = await get_qdrant().query_points(
         get_settings().qdrant_collection,
         query=vector,
@@ -61,14 +65,15 @@ async def stream_answer(question: str, passages: list[Passage], history: list[di
     context = "\n\n".join(
         f"[{p.number}] {p.filename}{f', page {p.page}' if p.page else ''}\n{p.text}" for p in passages
     )
+    model = get_settings().openai_chat_model
     stream = await get_openai().chat.completions.create(
-        model=get_settings().openai_chat_model,
+        model=model,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             *({"role": m["role"], "content": m["content"]} for m in history[-HISTORY_MESSAGES:]),
             {"role": "user", "content": f"Passages:\n\n{context}\n\nQuestion: {question}"},
         ],
-        reasoning_effort="low",
+        reasoning_effort=openai.omit if model.startswith(NON_REASONING_MODELS) else "low",
         max_completion_tokens=MAX_ANSWER_TOKENS,
         stream=True,
     )

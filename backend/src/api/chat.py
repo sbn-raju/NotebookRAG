@@ -13,6 +13,7 @@ from pydantic import BaseModel, StringConstraints
 
 from src.api.deps import CurrentUser, OwnedSession, rate_limit
 from src.api.sessions import touch_session
+from src.core.config import get_settings
 from src.db.mongo import get_db
 from src.services.messaging import PermanentJobError
 from src.services.rag import HISTORY_MESSAGES, Passage, retrieve, stream_answer
@@ -63,7 +64,10 @@ async def ask(body: Question, session: OwnedSession, user: CurrentUser) -> Strea
     await rate_limit("chat", user_id, limit=20, window_s=60)
     db = get_db()
     asked_at = datetime.now(UTC)
-    ready = await db.sources.find({"notebook_id": session["_id"], "user_id": user_id, "status": "ready"},
+    # Vectors of different models can't be compared: after a model change, a
+    # document is left out until src/scripts/reindex.py has re-indexed it.
+    ready = await db.sources.find({"notebook_id": session["_id"], "user_id": user_id, "status": "ready",
+                                   "embedding_model": get_settings().openai_embedding_model},
                                   {"filename": 1}).to_list()
     if not ready:
         raise HTTPException(status.HTTP_409_CONFLICT, "Add a document and wait until it is ready")
@@ -73,7 +77,7 @@ async def ask(body: Question, session: OwnedSession, user: CurrentUser) -> Strea
     try:
         passages = await retrieve(user_id, session["_id"], {str(s["_id"]): s["filename"] for s in ready},
                                   body.content, history)
-    except (PermanentJobError, RuntimeError) as e:  # raised by embed_texts
+    except (PermanentJobError, RuntimeError) as e:  # raised by embed_query
         logger.exception("Could not embed a question")
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Answers are not available right now") from e
 

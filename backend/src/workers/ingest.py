@@ -30,7 +30,7 @@ from pymongo import ReturnDocument
 
 from src.core.config import Settings, get_settings
 from src.db.mongo import close_mongo, connect_mongo, get_db
-from src.services.embeddings import close_openai
+from src.services.embeddings import close_openai, embed_texts
 from src.services.ingestion import publish_progress
 from src.services.messaging import (
     IngestConsumer,
@@ -114,6 +114,17 @@ def worker_settings(settings: Settings) -> Settings:
     })
 
 
+async def check_embeddings() -> None:
+    """Refuse to start if OpenAI rejects the key, model or vector size: otherwise
+    every queued source would be marked failed. An outage is left to the retries."""
+    try:
+        await embed_texts(["ping"])
+    except PermanentJobError as e:
+        raise SystemExit(f"{e}. Check the OPENAI_* settings and QDRANT_VECTOR_SIZE.") from e
+    except RuntimeError:
+        logger.warning("Could not check the embedding service", exc_info=True)
+
+
 async def run_worker(pipeline: Pipeline = run_pipeline, stop: asyncio.Event | None = None) -> None:
     settings = worker_settings(get_settings())
     if pipeline is run_pipeline and settings.openai_api_key is None:
@@ -134,6 +145,8 @@ async def run_worker(pipeline: Pipeline = run_pipeline, stop: asyncio.Event | No
         connection = await connect_rabbitmq(settings, name="notebookrag-ingest-worker")
         stack.push_async_callback(close_rabbitmq)
         stack.push_async_callback(close_openai)  # the client is created on first use
+        if pipeline is run_pipeline:
+            await check_embeddings()
 
         consumer = IngestConsumer(connection, ingest_topology(settings), settings.ingest_prefetch)
         logger.info("Ingestion worker started")

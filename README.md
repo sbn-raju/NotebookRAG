@@ -153,7 +153,7 @@ Users sign up, log in and work in **sessions**. A session is what the rest of th
 
 The object key is `sessions/{session_id}/sources/{source_id}/{filename}`. In `sources`, `user_id` and `notebook_id` are strings.
 
-The ingestion worker then takes the source to `ready`: download, extract, chunk, embed, index (stages 1–8 below; code in `backend/src/workers/pipeline/`). It needs `OPENAI_API_KEY` and refuses to start without it, so events wait in `documents.ingest`. Scanned PDFs without a text layer end as `failed`, because there is no OCR.
+The ingestion worker then takes the source to `ready`: download, extract, chunk, embed, index (stages 1–8 below; code in `backend/src/workers/pipeline/`). It needs `OPENAI_API_KEY` and refuses to start if the key is missing or OpenAI rejects it, so events wait in `documents.ingest`. Scanned PDFs without a text layer end as `failed`, because there is no OCR.
 
 Code: `backend/src/services/storage.py`, `backend/src/api/sources.py`, `frontend/src/api/sources.ts`, `frontend/src/features/sources/`.
 
@@ -173,9 +173,9 @@ Two mechanisms are supported. **Option A is the default.**
 | 1. Claim        | Atomically move the source from `uploaded` to `processing` in MongoDB. Skip if it is already `processing` or `ready` (idempotency). |
 | 2. Download     | Read the object from S3 (at most `MAX_UPLOAD_MB`).                                                 |
 | 3. Extract      | Pull out text according to file type (PDF, DOCX, TXT/MD, HTML for URLs). Keep page numbers for citations. |
-| 4. Clean        | Normalize whitespace, strip repeated headers and footers, drop empty pages.                        |
+| 4. Clean        | Normalize whitespace and Unicode, replace PDF ligatures, rejoin words hyphenated across lines, strip repeated headers and footers, drop empty pages. |
 | 5. Chunk        | Split on headings, paragraphs and sentences. Up to 700 tokens per chunk with up to 100 tokens of overlap; no overlap across headings. |
-| 6. Embed        | Call the OpenAI embeddings API (e.g. `text-embedding-3-small`) in batches, retrying with exponential backoff. |
+| 6. Embed        | Call the OpenAI embeddings API (e.g. `text-embedding-3-small`) in batches of 100 chunks, retrying with exponential backoff. A rejected request or an account without credit fails at once. Token usage and the OpenAI request ID are logged. |
 | 7. Index        | Upsert into Qdrant with a payload of `{user_id, notebook_id, source_id, chunk_id, index, page, text}`.    |
 | 8. Persist      | Store chunk metadata in MongoDB. Set the source to `ready` and record `chunk_count` and `token_count`. |
 | 9. Summarize    | *(Optional)* Generate a source summary and suggested questions, like NotebookLM's source guide.     |
@@ -369,7 +369,7 @@ The attempt number is carried in the `x-attempt` message header, not in the body
 | ------------------------------------ | -------------------------------------------------- | ---------- |
 | `session:{user_id}:{token_id}`       | Refresh-token / session allow-list (for logout)    | 7 days     |
 | `ratelimit:{user_id}:{route}`        | Per-user rate limiting (chat, upload)              | 1 min      |
-| `emb:q:{sha256(model+query)}`        | Cached query embeddings                            | 24 h       |
+| `emb:q:{sha256(model+size+query)}`   | Cached query embeddings                            | 24 h       |
 | `ingest:progress:{source_id}`        | Live ingestion progress (%) and stage              | 1 h        |
 | `notebook:{id}:sources`              | Cached source list for a notebook                  | 5 min      |
 | Pub/Sub `ingest:events:{user_id}`    | Pushes status changes to the API for SSE fan-out   | —          |
@@ -611,7 +611,7 @@ npm run dev   # http://localhost:5173
 - **Workers** scale on their own, based on RabbitMQ queue depth (`documents.ingest` ready + unacked messages).
 - **Backpressure**: prefetch limits and OpenAI batch sizing keep the system within embedding API rate limits.
 - **Failure handling**: retries with backoff, a DLQ for poison messages, and the source is marked `failed` with an error message the user can act on (plus a retry button).
-- **Re-indexing**: because Qdrant is a derived index, a `document.reindex` event rebuilds a source's vectors from S3 (e.g. after changing the embedding model).
+- **Re-indexing**: because Qdrant is a derived index, a `document.reindex` event rebuilds a source's vectors from S3. After changing the embedding model, run `python -m src.scripts.reindex`; chat leaves out a document until it is indexed with the current model. `--failed` queues failed documents again, e.g. after fixing an expired API key. A new vector size also needs a new `QDRANT_COLLECTION`.
 - **Deletion consistency**: deleting a source publishes `document.deleted`. The cleanup worker removes the Qdrant points, the Mongo chunks, and the S3 object.
 - **Observability**: structured JSON logs carrying `request_id` and `source_id`, metrics (ingestion latency, queue depth, retrieval latency, token usage), and health endpoints (`/health/live`, `/health/ready`).
 

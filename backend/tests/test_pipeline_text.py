@@ -7,7 +7,7 @@ import pytest
 
 from src.services.messaging import PermanentJobError
 from src.workers.pipeline.chunk import MAX_TOKENS, chunk_pages, count_tokens
-from src.workers.pipeline.extract import Page, extract
+from src.workers.pipeline.extract import Page, clean, extract
 
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
@@ -93,3 +93,9 @@ def test_heading_starts_a_new_chunk():
 def test_text_without_sentences_is_still_split(text):
     chunks = chunk_pages([Page(None, text)])
     assert len(chunks) > 1 and all(c.token_count <= MAX_TOKENS for c in chunks)
+
+
+def test_pdf_artifacts_are_repaired():
+    assert clean("\ufb01nance\u200b cafe\u0301 10\u00b2") == "finance caf\u00e9 10\u00b2"
+    [page] = extract(make_pdf([["The infor-", "mation of Jean-", "Paul, pages 10-", "20."]]), "application/pdf")
+    assert page.text == "The information of Jean-\nPaul, pages 10-\n20."

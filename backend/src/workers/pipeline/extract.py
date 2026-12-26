@@ -6,6 +6,7 @@ them, and the message is stored on the source for the user to read.
 
 import codecs
 import re
+import unicodedata
 import zipfile
 from collections import Counter
 from dataclasses import dataclass
@@ -46,9 +47,18 @@ def extract(data: bytes, mime_type: str) -> list[Page]:
     return pages
 
 
+# Typographic ligatures, which PDFs use for plain letter pairs ("ﬁnance"), and
+# invisible characters. Full NFKC normalization would go too far: 10² → 102.
+_CHARACTERS = str.maketrans({
+    "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl",
+    "\x00": None, "\u00ad": None, "\u200b": None, "\u2060": None, "\ufeff": None,
+})
+
+
 def clean(text: str) -> str:
     # Lone surrogates (seen in broken PDFs) can't be encoded as UTF-8.
-    text = text.encode("utf-8", "ignore").decode("utf-8").replace("\x00", "")
+    text = text.encode("utf-8", "ignore").decode("utf-8").translate(_CHARACTERS)
+    text = unicodedata.normalize("NFC", text)  # "e" + accent → "é"
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[^\S\n]+", " ", text)
     text = re.sub(r" ?\n ?", "\n", text)
@@ -63,11 +73,18 @@ def _pdf(data: bytes) -> list[Page]:
         # Many PDFs are encrypted with an empty password and open normally.
         if reader.is_encrypted and not reader.decrypt(""):
             raise PermanentJobError("The PDF is password-protected")
-        return [Page(i, page.extract_text()) for i, page in enumerate(reader.pages, start=1)]
+        return [Page(i, _join_split_words(page.extract_text())) for i, page in enumerate(reader.pages, start=1)]
     except PermanentJobError:
         raise
     except Exception as e:  # noqa: BLE001 - malformed PDFs raise many exception types
         raise PermanentJobError("The PDF could not be read") from e
+
+
+def _join_split_words(text: str) -> str:
+    """Undo hyphenation at line ends ("infor-\\nmation"). Only between lowercase
+    letters, so ranges and names (10-\\n20, Jean-\\nPaul) stay as they are."""
+    return re.sub(r"(?<=[^\W\d_])[-\u00ad] ?\n(?=[^\W\d_])",
+                  lambda m: "" if text[m.start() - 1].islower() and text[m.end()].islower() else m[0], text)
 
 
 def _docx(data: bytes) -> str:
