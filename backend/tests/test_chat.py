@@ -25,7 +25,7 @@ def client():
 @pytest.fixture
 def chat(client, monkeypatch):
     """Two people with one document each, and a fake model that cites passage 1."""
-    prompts, embedded, sources = [], [], []
+    prompts, embedded, sources, requests = [], [], [], []
     state = {"error": False}
 
     class Stream:
@@ -45,19 +45,21 @@ def chat(client, monkeypatch):
     class Completions:
         async def create(self, **kwargs):
             prompts.append(kwargs["messages"])
+            requests.append(kwargs)
             return Stream()
 
-    async def embed(texts):
-        embedded.extend(texts)
-        return [[0.1] * get_settings().qdrant_vector_size for _ in texts]
+    async def embed(text):
+        embedded.append(text)
+        return [0.1] * get_settings().qdrant_vector_size
 
     fake = type("Client", (), {"chat": type("Chat", (), {"completions": Completions()})})
     monkeypatch.setattr(rag, "get_openai", lambda: fake)
-    monkeypatch.setattr(rag, "embed_texts", embed)
+    monkeypatch.setattr(rag, "embed_query", embed)
 
-    async def add_source(user_id, session_id, text, status="ready"):
+    async def add_source(user_id, session_id, text, status="ready", model=None):
         source = {"_id": ObjectId(), "user_id": user_id, "notebook_id": session_id,
-                  "filename": "facts.pdf", "status": status}
+                  "filename": "facts.pdf", "status": status,
+                  "embedding_model": model or get_settings().openai_embedding_model}
         await get_db().sources.insert_one(source)
         await index_chunks(source, [Chunk(0, 3, text, 5)], [[0.1] * get_settings().qdrant_vector_size])
         sources.append(source)
@@ -68,7 +70,7 @@ def chat(client, monkeypatch):
         client.portal.call(add_source, a.id, sa, "The sky is blue.")
         client.portal.call(add_source, b.id, sb, "SECRET of person B.")
         yield {"a": a, "b": b, "sa": sa, "sb": sb, "prompts": prompts, "embedded": embedded, "state": state,
-               "people": people, "add_source": add_source}
+               "people": people, "add_source": add_source, "requests": requests}
 
         async def remove():
             for s in sources:
@@ -96,12 +98,20 @@ def test_answer_is_streamed_cited_and_saved(client, chat):
     assert [m["role"] for m in saved] == ["user", "assistant"] and saved[1] == message
 
 
+@pytest.mark.parametrize(("model", "effort"), [("gpt-4o-mini", openai.omit), ("gpt-6-luna", "low")])
+def test_reasoning_effort_is_only_sent_to_reasoning_models(client, chat, monkeypatch, model, effort):
+    monkeypatch.setattr(get_settings(), "openai_chat_model", model)
+    _ask(client, chat["a"], chat["sa"], "What colour is the sky?")
+    assert (chat["requests"][-1]["model"], chat["requests"][-1]["reasoning_effort"]) == (model, effort)
+
+
 def test_only_own_ready_documents_reach_the_model(client, chat):
     client.portal.call(chat["add_source"], chat["a"].id, chat["sa"], "UNFINISHED text", "processing")
+    client.portal.call(chat["add_source"], chat["a"].id, chat["sa"], "OUTDATED text", "ready", "older-model")
     _ask(client, chat["a"], chat["sa"], "Tell me everything")
     prompt = json.dumps(chat["prompts"][-1])
     assert "The sky is blue." in prompt
-    assert "SECRET" not in prompt and "UNFINISHED" not in prompt
+    assert "SECRET" not in prompt and "UNFINISHED" not in prompt and "OUTDATED" not in prompt
 
 
 def test_follow_up_uses_the_conversation(client, chat):

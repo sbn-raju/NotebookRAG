@@ -102,10 +102,17 @@ def test_missing_file_is_permanent(client, fakes):
     client.portal.call(run)
 
 
-@pytest.mark.parametrize(("status", "error"), [(401, PermanentJobError), (503, RuntimeError)])
-def test_openai_errors_hide_the_key(client, monkeypatch, status, error):
+@pytest.mark.parametrize(("status", "code", "error"), [
+    (401, "invalid_api_key", PermanentJobError),
+    (429, "insufficient_quota", PermanentJobError),
+    (429, "rate_limit_exceeded", RuntimeError),
+    (503, None, RuntimeError),
+])
+def test_openai_errors_hide_the_key(client, monkeypatch, status, code, error):
+    monkeypatch.setattr(embeddings, "INGEST_RETRIES", 0)
+
     def respond(request):
-        return httpx2.Response(status, json={"error": {"message": "Incorrect API key provided: sk-secret"}})
+        return httpx2.Response(status, json={"error": {"message": "Bad API key: sk-secret", "code": code}})
 
     async def run():
         fake = openai.AsyncOpenAI(api_key="sk-secret", max_retries=0,
